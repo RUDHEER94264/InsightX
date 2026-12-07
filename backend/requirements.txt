@@ -1,0 +1,11 @@
+fastapi
+uvicorn[standard]
+pandas
+numpy
+sqlalchemy
+pydantic-settings
+python-multipart
+openpyxl
+psycopg[binary]
+pytest
+httpx

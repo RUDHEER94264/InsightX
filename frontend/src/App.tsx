@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import './App.css'
 import { HeaderBar } from './components/HeaderBar'
 import { Sidebar } from './components/Sidebar'
@@ -18,10 +18,16 @@ import {
   computeColumnProfile,
   computeDatasetQualitySummary,
 } from './services/analyticsEngine'
-import { checkSqlBackendAvailability } from './services/apiClient'
+import {
+  checkSqlBackendAvailability,
+  deleteDatasetFromBackend,
+  fetchDatasetPreviewFromBackend,
+  fetchDatasetsFromBackend,
+  mapBackendDatasetToItem,
+  uploadDatasetToBackend,
+} from './services/apiClient'
 import {
   exportRowsToCsv,
-  parseUploadedFile,
   triggerFileDownload,
 } from './services/datasetParser'
 import type { DataRow, DatasetColumn, DatasetItem, NavSection } from './types/bi'
@@ -38,7 +44,12 @@ export function App() {
   const [activeDatasetId, setActiveDatasetId] = useState<string>(
     'demo-retail-orders-2026',
   )
+  const [isLoadingDatasets, setIsLoadingDatasets] = useState(true)
+  const [datasetsLoadError, setDatasetsLoadError] = useState<string | null>(null)
+  const [isUploading, setIsUploading] = useState(false)
+  const [uploadProgress, setUploadProgress] = useState<number>(0)
   const [uploadError, setUploadError] = useState<string | null>(null)
+  const [deletingDatasetId, setDeletingDatasetId] = useState<string | null>(null)
   const [sqlQueryText, setSqlQueryText] = useState<string>(
     'SELECT *\nFROM demo_retail_orders_2026\nLIMIT 25;',
   )
@@ -56,20 +67,147 @@ export function App() {
   const activeDataset =
     datasets.find((ds) => ds.id === activeDatasetId) ?? datasets[0] ?? null
 
+  const loadBackendDatasets = useCallback(async (searchQuery?: string) => {
+    setIsLoadingDatasets(true)
+    setDatasetsLoadError(null)
+    try {
+      const response = await fetchDatasetsFromBackend(searchQuery)
+      setDatasets((prev) => {
+        const prevById = new Map(prev.map((item) => [item.id, item]))
+        const backendItems = response.items.map((meta) => {
+          const existing = prevById.get(meta.id)
+          return mapBackendDatasetToItem(meta, existing?.rows ?? [])
+        })
+        const preservedLocalItems = prev.filter(
+          (item) => item.origin === 'demo' || item.isLocalOnly,
+        )
+        return [...backendItems, ...preservedLocalItems]
+      })
+    } catch (err) {
+      const message =
+        err instanceof Error
+          ? err.message
+          : 'Failed to load datasets from the FastAPI backend.'
+      setDatasetsLoadError(message)
+    } finally {
+      setIsLoadingDatasets(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    let cancelled = false
+
+    const initializeDatasets = async () => {
+      try {
+        const response = await fetchDatasetsFromBackend()
+        if (cancelled) return
+        setDatasets((prev) => {
+          const prevById = new Map(prev.map((item) => [item.id, item]))
+          const backendItems = response.items.map((meta) => {
+            const existing = prevById.get(meta.id)
+            return mapBackendDatasetToItem(meta, existing?.rows ?? [])
+          })
+          const preservedLocalItems = prev.filter(
+            (item) => item.origin === 'demo' || item.isLocalOnly,
+          )
+          return [...backendItems, ...preservedLocalItems]
+        })
+        setDatasetsLoadError(null)
+      } catch (err) {
+        if (cancelled) return
+        const message =
+          err instanceof Error
+            ? err.message
+            : 'Failed to load datasets from the FastAPI backend.'
+        setDatasetsLoadError(message)
+      } finally {
+        if (!cancelled) {
+          setIsLoadingDatasets(false)
+        }
+      }
+    }
+
+    void initializeDatasets()
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
+  useEffect(() => {
+    if (
+      !activeDataset ||
+      activeDataset.origin !== 'uploaded' ||
+      activeDataset.isLocalOnly ||
+      activeDataset.rows.length > 0 ||
+      activeDataset.records === 0
+    ) {
+      return
+    }
+
+    let cancelled = false
+    const hydrateRows = async () => {
+      try {
+        const preview = await fetchDatasetPreviewFromBackend(
+          activeDataset.id,
+          Math.min(500, Math.max(1, activeDataset.records)),
+          0,
+        )
+        if (cancelled) return
+        setDatasets((prev) =>
+          prev.map((ds) =>
+            ds.id === activeDataset.id ? { ...ds, rows: preview.rows } : ds,
+          ),
+        )
+      } catch {
+        // Preview errors are surfaced directly inside DatasetExplorerView
+      }
+    }
+
+    void hydrateRows()
+    return () => {
+      cancelled = true
+    }
+  }, [activeDataset])
+
   const handleUploadFile = async (file: File) => {
     try {
+      setIsUploading(true)
+      setUploadProgress(0)
       setUploadError(null)
-      const parsed = await parseUploadedFile(file)
-      setDatasets((prev) => [parsed, ...prev])
-      setActiveDatasetId(parsed.id)
+
+      const uploadedMeta = await uploadDatasetToBackend(file, (pct) => {
+        setUploadProgress(pct)
+      })
+
+      let initialRows: DataRow[] = []
+      try {
+        const preview = await fetchDatasetPreviewFromBackend(
+          uploadedMeta.id,
+          Math.min(500, Math.max(1, uploadedMeta.row_count)),
+          0,
+        )
+        initialRows = preview.rows
+      } catch {
+        initialRows = []
+      }
+
+      const mapped = mapBackendDatasetToItem(uploadedMeta, initialRows)
+      setDatasets((prev) => [
+        mapped,
+        ...prev.filter((item) => item.id !== mapped.id),
+      ])
+      setActiveDatasetId(mapped.id)
       showToast(
-        `Loaded "${parsed.name}" (${parsed.records.toLocaleString()} rows × ${parsed.columns.length} cols)`,
+        `Uploaded "${mapped.originalFilename ?? mapped.name}" (${mapped.records.toLocaleString()} rows × ${mapped.columns.length} cols)`,
       )
     } catch (err) {
       const message =
-        err instanceof Error ? err.message : 'Failed to parse uploaded file.'
+        err instanceof Error ? err.message : 'Failed to upload dataset file.'
       setUploadError(message)
       setActiveSection('datasets')
+    } finally {
+      setIsUploading(false)
+      setUploadProgress(0)
     }
   }
 
@@ -99,7 +237,25 @@ export function App() {
     showToast(`Loaded sample demo dataset "${demo.name}"`)
   }
 
-  const handleRemoveDataset = (id: string) => {
+  const handleRemoveDataset = async (id: string) => {
+    const target = datasets.find((d) => d.id === id)
+    if (!target) return
+
+    if (target.origin === 'uploaded' && !target.isLocalOnly) {
+      try {
+        setDeletingDatasetId(id)
+        setUploadError(null)
+        await deleteDatasetFromBackend(id)
+      } catch (err) {
+        const message =
+          err instanceof Error ? err.message : 'Failed to delete dataset.'
+        setUploadError(message)
+        return
+      } finally {
+        setDeletingDatasetId(null)
+      }
+    }
+
     setDatasets((prev) => {
       const next = prev.filter((d) => d.id !== id)
       if (activeDatasetId === id) {
@@ -107,7 +263,11 @@ export function App() {
       }
       return next
     })
-    showToast('Dataset removed from workspace')
+    showToast(
+      target.origin === 'uploaded' && !target.isLocalOnly
+        ? `Deleted "${target.originalFilename ?? target.name}" from backend`
+        : 'Dataset removed from workspace',
+    )
   }
 
   const handleApplyCleaningCopy = (
@@ -121,6 +281,7 @@ export function App() {
       id: `ds-cleaned-${Date.now()}`,
       name: `${sourceDataset.name}_cleaned`,
       origin: 'uploaded',
+      isLocalOnly: true,
       source: sourceDataset.source,
       records: cleanedRows.length,
       sizeLabel: sourceDataset.sizeLabel,
@@ -245,7 +406,7 @@ export function App() {
       <input
         ref={globalUploadRef}
         type="file"
-        accept=".csv,.xlsx,.xls"
+        accept=".csv,.xlsx"
         className="sr-only"
         onChange={handleGlobalFileInputChange}
         aria-label="Global dataset upload"
@@ -292,14 +453,22 @@ export function App() {
               onUploadFile={handleUploadFile}
               onLoadDemoDataset={handleLoadDemoDataset}
               onRemoveDataset={handleRemoveDataset}
+              onSearchBackendDatasets={loadBackendDatasets}
+              isLoadingDatasets={isLoadingDatasets}
+              datasetsLoadError={datasetsLoadError}
+              isUploading={isUploading}
+              uploadProgress={uploadProgress}
               uploadError={uploadError}
+              deletingDatasetId={deletingDatasetId}
               onClearUploadError={() => setUploadError(null)}
             />
           )}
 
           {activeSection === 'profiling' && (
             <DataProfilingView
+              datasets={datasets}
               activeDataset={activeDataset}
+              onSelectDataset={setActiveDatasetId}
               onUploadClick={triggerGlobalUpload}
               onLoadDemoClick={handleLoadDemoDataset}
             />

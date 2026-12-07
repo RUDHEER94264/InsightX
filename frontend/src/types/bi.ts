@@ -59,7 +59,7 @@ export interface DatasetItem {
   id: string
   name: string
   origin: DatasetOrigin
-  source: 'Demo CSV' | 'CSV Upload' | 'PostgreSQL' | 'Warehouse Export'
+  source: 'Demo CSV' | 'CSV Upload' | 'XLSX Upload' | 'PostgreSQL' | 'Warehouse Export'
   records: number
   sizeLabel: string
   lastUpdated: string
@@ -68,6 +68,9 @@ export interface DatasetItem {
   description: string
   columns: DatasetColumn[]
   rows: DataRow[]
+  originalFilename?: string
+  fileFormat?: 'csv' | 'xlsx'
+  isLocalOnly?: boolean
 }
 
 export type ReportFormat = 'PDF' | 'CSV' | 'XLSX'
